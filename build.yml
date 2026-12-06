@@ -1,0 +1,120 @@
+name: Compiler le deb
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decompresser WebDrop-complet.zip
+        run: |
+          unzip -o WebDrop-complet.zip
+          ls -la
+          test -f Makefile || { echo "Makefile INTROUVABLE a la racine"; exit 1; }
+
+      - name: Installer Theos et les SDK
+        uses: Randomblock1/theos-action@v1
+
+      - name: Lister les SDK iOS disponibles
+        run: |
+          echo "THEOS=$THEOS"
+          test -d "$THEOS" || { echo "Theos introuvable"; exit 1; }
+          ls "$THEOS/sdks"
+          LIST=""
+          for v in 9.3 9.2 9.1 9.0 8.4 8.3 8.2 8.1 8.0 7.1 7.0 10.3; do
+            if [ -d "$THEOS/sdks/iPhoneOS$v.sdk" ]; then LIST="$LIST $v"; fi
+          done
+          echo "SDK disponibles:$LIST"
+          if [ -z "$LIST" ]; then
+            echo "Aucun SDK iOS 7.0 a 10.3 trouve: les SDK recents ne gerent plus armv7"
+            exit 1
+          fi
+          echo "SDK_LIST=$LIST" >> "$GITHUB_ENV"
+
+      - name: Ranger les fichiers dans les dossiers (si tout est a plat)
+        run: |
+          mkdir -p Resources/en.lproj Resources/fr.lproj
+          if [ -f Info.plist ]; then mv Info.plist Resources/Info.plist; fi
+          if [ -f Icon.png ]; then mv Icon.png Resources/Icon.png; fi
+          if [ -f "Icon@2x.png" ]; then mv "Icon@2x.png" "Resources/Icon@2x.png"; fi
+          if [ -f Localizable-en.strings ]; then mv Localizable-en.strings Resources/en.lproj/Localizable.strings; fi
+          if [ -f Localizable-fr.strings ]; then mv Localizable-fr.strings Resources/fr.lproj/Localizable.strings; fi
+          ls -R Resources
+
+      - name: Compiler le deb (essaie chaque SDK jusqu'au premier qui marche)
+        run: |
+          OK=0
+          for v in $SDK_LIST; do
+            echo "=================== Essai avec le SDK $v ==================="
+            D="$THEOS/sdks/iPhoneOS$v.sdk"
+            for lib in $(grep -ho '/usr/lib/system/[A-Za-z0-9_.+-]*\.dylib' "$D"/usr/lib/libSystem*.tbd 2>/dev/null | sort -u); do
+              t="$D${lib%.dylib}.tbd"
+              if [ ! -f "$t" ] && [ ! -f "$D$lib" ]; then
+                mkdir -p "$(dirname "$t")"
+                printf -- '---\narchs: [ armv7, armv7s, arm64 ]\nplatform: ios\ninstall-name: %s\nexports: []\n...\n' "$lib" > "$t"
+                echo "tbd manquant remplace par un stub: $t"
+              fi
+            done
+            rm -rf .theos packages
+            if make package FINALPACKAGE=1 SDKVER="$v"; then
+              OK=1
+              echo "==> COMPILATION REUSSIE avec le SDK $v"
+              break
+            fi
+            echo "==> Echec avec le SDK $v, essai suivant"
+          done
+          [ "$OK" = 1 ]
+
+      - name: Envoyer le deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebDrop-deb
+          path: packages/*.deb
+
+      - name: Fabriquer les IPA (WebDrop.ipa universel et WebDrop-arm64.ipa)
+        continue-on-error: true
+        run: |
+          set -e
+          DEB=$(ls packages/*.deb | head -n 1)
+          rm -rf work ipa
+          mkdir -p work ipa/Payload
+          dpkg-deb -x "$DEB" work
+          test -d work/Applications/WebDrop.app || { echo "WebDrop.app introuvable dans le deb"; exit 1; }
+          cp -R work/Applications/WebDrop.app ipa/Payload/
+          (cd ipa && zip -qry ../packages/WebDrop.ipa Payload)
+          echo "IPA universel cree"
+
+          cat > thin.py <<'PY'
+          import struct, sys
+          p = 'ipa/Payload/WebDrop.app/WebDrop'
+          d = open(p, 'rb').read()
+          if struct.unpack('>I', d[:4])[0] != 0xcafebabe:
+              print('binaire non universel: pas de version arm64 separee')
+              sys.exit(2)
+          n = struct.unpack('>I', d[4:8])[0]
+          for i in range(n):
+              cpu, sub, off, size, al = struct.unpack('>5I', d[8 + 20 * i:28 + 20 * i])
+              if cpu == 0x0100000c:
+                  open(p, 'wb').write(d[off:off + size])
+                  print('tranche arm64 extraite:', size, 'octets')
+                  sys.exit(0)
+          print('pas de tranche arm64 dans le binaire')
+          sys.exit(3)
+          PY
+          if python3 thin.py; then
+            (cd ipa && zip -qry ../packages/WebDrop-arm64.ipa Payload)
+            echo "IPA arm64 cree"
+          else
+            echo "IPA arm64 non cree (voir message ci-dessus)"
+          fi
+          ls -l packages
+
+      - name: Envoyer les IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebDrop-ipa
+          path: packages/*.ipa
